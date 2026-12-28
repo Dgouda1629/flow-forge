@@ -1,0 +1,78 @@
+# Full local stack: PostgreSQL + Redis + SQS (ElasticMQ) + API + workers.
+#   docker compose up -d --build                      # 1 worker container x 10 slots
+#   docker compose up -d --build --scale worker=5     # 5 x 10 = 50 concurrent workers
+# The API and workers read the repository's single .env (cp .env.example .env).
+# env_file values go straight into the containers, so variables set globally on your machine
+# (e.g. AWS_REGION) cannot override them. Only container wiring is replaced below.
+x-app-env-file: &app-env-file
+  - path: .env
+    required: true
+
+x-app-env: &app-env
+  DATABASE_URL: postgresql://flowforge:flowforge@postgres:5432/flowforge
+  REDIS_URL: redis://redis:6379
+  # Inside Docker a local SQS endpoint (127.0.0.1 / localhost in .env) means the ElasticMQ container.
+  # Real AWS endpoints are left untouched (see sqsEndpoint in app/src/infra/config.ts).
+  LOCAL_SQS_HOST: elasticmq:9324
+  # Test knobs that can be overridden per run, e.g. RATE_LIMIT_MAX_REQUESTS=100000 docker compose up ...
+  RATE_LIMIT_MAX_REQUESTS: ${RATE_LIMIT_MAX_REQUESTS:-100}
+  EXECUTION_LEASE_MS: ${EXECUTION_LEASE_MS:-30000}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    command: ["postgres", "-c", "max_connections=300"]
+    environment:
+      POSTGRES_DB: flowforge
+      POSTGRES_USER: flowforge
+      POSTGRES_PASSWORD: flowforge
+    ports: ["5433:5432"]
+    volumes: [postgres-data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flowforge -d flowforge"]
+      interval: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      retries: 20
+
+  elasticmq:
+    image: softwaremill/elasticmq-native:1.6.11
+    ports: ["9324:9324"]
+    volumes: [./deploy/local/elasticmq.conf:/opt/elasticmq.conf:ro]
+
+  api:
+    build: ./app
+    env_file: *app-env-file
+    environment:
+      <<: *app-env
+      PORT: 3000
+    ports: ["3000:3000"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      elasticmq: { condition: service_started }
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:3000/health"]
+      interval: 5s
+      retries: 20
+
+  worker:
+    build: ./app
+    command: ["node", "dist/worker.js"]
+    env_file: *app-env-file
+    environment:
+      <<: *app-env
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-10}
+      DATABASE_POOL_SIZE: 15
+    stop_grace_period: 30s
+    depends_on:
+      api: { condition: service_healthy }
+
+volumes:
+  postgres-data:
