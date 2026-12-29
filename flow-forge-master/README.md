@@ -1,4 +1,4 @@
-# FlowForge — Distributed Workflow Engine
+# FlowForge — Distributed Workflow Engine.
 
 FlowForge runs multi-step workflows (DAGs of jobs) on a pool of horizontally scalable workers.
 An API accepts workflow runs and puts them on **AWS SQS**. Workers pull them, run each step when its
